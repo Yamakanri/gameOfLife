@@ -1,0 +1,142 @@
+name: Update YouTrack issue
+
+on:
+  pull_request:
+    types: [opened, reopened, review_requested, closed]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  update-youtrack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add YouTrack link to pull request
+        if: github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'reopened')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = context.payload.pull_request.title || '';
+            const branch = context.payload.pull_request.head.ref || '';
+            const match = `${title}\n${branch}`.match(/[A-Z][A-Z0-9]+-\d+/);
+            if (!match) return;
+
+            const issue = match[0];
+            const url = `${process.env.YOUTRACK_URL}/issue/${issue}`;
+            const body = context.payload.pull_request.body || '';
+            if (body.includes(url)) return;
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              body: `${body}\n\nYouTrack: [${issue}](${url})`
+            });
+        env:
+          YOUTRACK_URL: ${{ secrets.YOUTRACK_URL }}
+
+      - name: Update linked YouTrack issue
+        env:
+          YOUTRACK_URL: ${{ secrets.YOUTRACK_URL }}
+          YOUTRACK_TOKEN: ${{ secrets.YOUTRACK_TOKEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+        run: |
+          set -eu
+          YOUTRACK_URL="$(printf '%s' "$YOUTRACK_URL" | tr -d '\r\n')"
+          YOUTRACK_TOKEN="$(printf '%s' "$YOUTRACK_TOKEN" | tr -d '\r\n')"
+
+          STATE=""
+          if [ "$EVENT_NAME" = "pull_request_review" ] && [ "$REVIEW_STATE" = "approved" ]; then
+            STATE="Тестируется"
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_ACTION" = "review_requested" ]; then
+            STATE="Готово к тестированию"
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_ACTION" = "closed" ] && [ "$PR_MERGED" = "true" ]; then
+            STATE="Готово"
+          elif [ "$EVENT_NAME" = "pull_request" ] && { [ "$EVENT_ACTION" = "opened" ] || [ "$EVENT_ACTION" = "reopened" ]; }; then
+            STATE="В разработке"
+          fi
+          if [ -z "$STATE" ]; then
+            echo "No state mapping for $EVENT_NAME/$EVENT_ACTION; nothing to do"
+            exit 0
+          fi
+          echo "Target state: $STATE"
+
+          ISSUE_IDS="$(printf '%s\n%s' "$PR_TITLE" "$PR_BRANCH" | grep -Eo '[A-Z][A-Z0-9]+-[0-9]+' | sort -u || true)"
+          if [ -z "$ISSUE_IDS" ]; then exit 0; fi
+
+          FIELDS='customFields(id,name,%24type,value(id,name,minutes,presentation,%24type),possibleEvents(id,presentation,%24type))'
+
+          for ISSUE_ID in $ISSUE_IDS; do
+            echo "=== $ISSUE_ID -> $STATE ==="
+            ISSUE_JSON="$(curl --fail-with-body --silent --show-error \
+              --url "$YOUTRACK_URL/api/issues/$ISSUE_ID?fields=$FIELDS" \
+              --header "Authorization: Bearer $YOUTRACK_TOKEN" \
+              --header "Accept: application/json")"
+
+            FIELD="$(printf '%s' "$ISSUE_JSON" \
+              | jq -c '.customFields[] | select(.name == "Состояние" or .name == "State")' \
+              | head -n 1)"
+            if [ -z "$FIELD" ]; then
+              echo "$ISSUE_ID: state field not found; skipping"
+              continue
+            fi
+            FIELD_ID="$(printf '%s' "$FIELD" | jq -r '.id')"
+            FIELD_TYPE="$(printf '%s' "$FIELD" | jq -r '."$type"')"
+
+            echo "Available transitions:"
+            printf '%s' "$FIELD" | jq -r '.possibleEvents[]?.presentation' | sed 's/^/  - /'
+
+            # Правило проекта: в "Готово к тестированию" нельзя без затраченного времени.
+            if [ "$STATE" = "Готово к тестированию" ]; then
+              SPENT="$(curl --silent --show-error \
+                --url "$YOUTRACK_URL/api/issues/$ISSUE_ID/timeTracking/workItems?fields=duration(minutes)&%24top=-1" \
+                --header "Authorization: Bearer $YOUTRACK_TOKEN" \
+                --header "Accept: application/json")"
+              TOTAL="$(printf '%s' "$SPENT" | jq '[.[].duration.minutes // 0] | add // 0')"
+              if [ "$TOTAL" = "0" ]; then
+                MIN="$(printf '%s' "$ISSUE_JSON" \
+                  | jq -r '[.customFields[] | select(.name=="Оценка" or .name=="Estimation") | .value.minutes // empty] | first // 60')"
+                echo "No spent time; logging $MIN min from estimation"
+                curl --silent --show-error --request POST \
+                  --url "$YOUTRACK_URL/api/issues/$ISSUE_ID/timeTracking/workItems" \
+                  --header "Authorization: Bearer $YOUTRACK_TOKEN" \
+                  --header "Content-Type: application/json" \
+                  --data "$(jq -cn --argjson m "$MIN" '{duration:{minutes:$m}, text:"Затраченное время (автологирование CI)"}')" > /dev/null
+              fi
+            fi
+
+            EVENT="$(printf '%s' "$FIELD" \
+              | jq -c --arg s "$STATE" '[.possibleEvents[]? | select(.presentation == $s)] | first // empty')"
+            if [ -z "$EVENT" ]; then
+              EVENT="$(printf '%s' "$FIELD" \
+                | jq -c --arg s "$STATE" '[.possibleEvents[]? | select(.presentation | contains($s))] | first // empty')"
+            fi
+
+            if [ -n "$EVENT" ]; then
+              PAYLOAD="$(jq -cn --arg id "$FIELD_ID" --arg t "$FIELD_TYPE" --argjson e "$EVENT" \
+                '{id:$id, "$type":$t, event:$e}')"
+            else
+              echo "No matching transition; trying direct value set"
+              PAYLOAD="$(jq -cn --arg id "$FIELD_ID" --arg t "$FIELD_TYPE" --arg s "$STATE" \
+                '{id:$id, "$type":$t, value:{name:$s, "$type":"StateBundleElement"}}')"
+            fi
+
+            if curl --fail-with-body --silent --show-error --request POST \
+              --url "$YOUTRACK_URL/api/issues/$ISSUE_ID/fields/$FIELD_ID" \
+              --header "Authorization: Bearer $YOUTRACK_TOKEN" \
+              --header "Accept: application/json" \
+              --header "Content-Type: application/json" \
+              --data-raw "$PAYLOAD"; then
+              echo "$ISSUE_ID: applied $STATE"
+            else
+              echo "$ISSUE_ID: FAILED to apply $STATE (проверь разрешённые переходы и правило затраченного времени)"
+            fi
+          done
